@@ -32,21 +32,30 @@ jobs:
 
       - name: Utled versjon
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            version="${{ github.event.inputs.version }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
           else
             version="${GITHUB_REF_NAME#v}"
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if ! printf '%s' "$version" | grep -qE '^[0-9]+(\.[0-9]+)+$'; then
+            echo "::error::Ugyldig versjon '$version' — forventer tall adskilt med punktum, f.eks. 1.1.2 (uten ledende v)."
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
-      - name: Sjekk at PHP-headeren matcher taggen (fanger glemt versjons-bump)
+      - name: Sjekk at PHP-headeren matcher versjonen (fanger glemt versjons-bump)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           mainfile=$(grep -rl "Plugin Name:" --include="*.php" . | head -1)
           header=$(grep -oiP '^\s*\*\s*Version:\s*\K[0-9.]+' "$mainfile" | head -1)
-          echo "Header=$header  Tag=${{ steps.ver.outputs.version }}  (fil: $mainfile)"
-          if [ "$header" != "${{ steps.ver.outputs.version }}" ]; then
-            echo "::error::Plugin-headerens Version ($header) er ikke lik taggen (${{ steps.ver.outputs.version }}). Bump headeren og tagg på nytt."
+          echo "Header=$header  Version=$VERSION  (fil: $mainfile)"
+          if [ "$header" != "$VERSION" ]; then
+            echo "::error::Plugin-headerens Version ($header) er ikke lik release-versjonen ($VERSION). Bump headeren og tagg/kjør på nytt."
             exit 1
           fi
 
