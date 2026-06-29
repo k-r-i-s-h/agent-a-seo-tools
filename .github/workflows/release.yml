@@ -1,0 +1,47 @@
+# Release-workflow for k-r-i-s-h/agent-a-seo-tools.
+# Når du pusher en versjons-tag (f.eks. v1.1.2) bygger den rank-math-api-manager.zip
+# og publiserer GitHub-releasen med zip-en som vedlegg. Updateren i pluginen krever
+# et vedlegg med EKSAKT navn `rank-math-api-manager.zip` (den hopper over GitHubs
+# auto-genererte "Source code"), og WP-mappa i zip-en må være `rank-math-api-manager/`.
+
+name: Release plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Utled versjon fra tag
+        id: ver
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Sjekk at PHP-headeren matcher taggen (fanger glemt versjons-bump)
+        run: |
+          mainfile=$(grep -rl "Plugin Name:" --include="*.php" . | head -1)
+          header=$(grep -oiP '^\s*\*\s*Version:\s*\K[0-9.]+' "$mainfile" | head -1)
+          echo "Header=$header  Tag=${{ steps.ver.outputs.version }}  (fil: $mainfile)"
+          if [ "$header" != "${{ steps.ver.outputs.version }}" ]; then
+            echo "::error::Plugin-headerens Version ($header) er ikke lik taggen (${{ steps.ver.outputs.version }}). Bump headeren og tagg på nytt."
+            exit 1
+          fi
+
+      - name: Bygg rank-math-api-manager.zip
+        run: |
+          git archive --format=tar --prefix=rank-math-api-manager/ HEAD | tar -xf -
+          zip -r rank-math-api-manager.zip rank-math-api-manager
+          unzip -l rank-math-api-manager.zip
+
+      - name: Publiser release med zip-vedlegg
+        uses: softprops/action-gh-release@v2
+        with:
+          files: rank-math-api-manager.zip
+          generate_release_notes: true
