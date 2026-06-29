@@ -3,7 +3,7 @@
  * Plugin Name: Agent A SEO Tools
  * Plugin URI: https://agenta.no
  * Description: Rank Math metadata-oppdatering (SEO-tittel, beskrivelse, canonical, fokusnøkkelord) via REST API, pluss vendor-nøytrale AI-synlighetsverktøy som llms.txt. Fungerer med både Rank Math og Yoast.
- * Version: 1.1.2
+ * Version: 1.1.3
  * Author: Agenta AS
  * Author URI: https://agenta.no
  * License: GPL v3 or later
@@ -29,7 +29,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants
-define('RANK_MATH_API_VERSION', '1.1.2');
+define('RANK_MATH_API_VERSION', '1.1.3');
 define('RANK_MATH_API_PLUGIN_FILE', __FILE__);
 define('RANK_MATH_API_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('RANK_MATH_API_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -143,6 +143,9 @@ class Rank_Math_API_Manager_Extended {
 		
 		// Auto-update system hooks
 		add_filter( 'pre_set_site_transient_update_plugins', [ $this, 'check_for_update' ] );
+		// WP 5.8+ requires a callback on update_plugins_<host-of-Update-URI> for the
+		// "Enable auto-updates" link to appear for a plugin hosted outside wordpress.org.
+		add_filter( 'update_plugins_github.com', [ $this, 'update_uri_handler' ], 10, 3 );
 		add_filter( 'plugins_api', [ $this, 'plugin_info' ], 10, 3 );
 		
 		// Vendor-neutral routes (llms.txt, capability discovery) — no SEO plugin required.
@@ -1798,6 +1801,64 @@ class Rank_Math_API_Manager_Extended {
 		}
 
 		return $transient;
+	}
+
+	/**
+	 * WordPress 5.8+ "Update URI" handler for github.com-hosted updates.
+	 *
+	 * The plugin header declares `Update URI: https://github.com/...`. For such a
+	 * non-wordpress.org host, WordPress hides the "Enable auto-updates" link (showing
+	 * "Auto-updates are not available for this plugin." instead) unless a callback
+	 * responds on the `update_plugins_{$hostname}` filter. Returning a non-false value
+	 * marks the plugin "update-supported"; WordPress then files it under the update
+	 * transient's `response` (a newer release exists) or `no_update` (already current),
+	 * and the auto-update toggle appears in either case.
+	 *
+	 * Update delivery itself stays in check_for_update(); this reads only already-cached
+	 * release data, so rendering the Plugins screen never triggers a GitHub request.
+	 *
+	 * @since 1.1.3
+	 * @param array|false $update      Update offer accumulated so far (false by default).
+	 * @param array       $plugin_data Header data for the plugin file being evaluated.
+	 * @param string      $plugin_file Plugin file path relative to the plugins directory.
+	 * @return array|false Update offer for our plugin, or $update unchanged for others.
+	 */
+	public function update_uri_handler( $update, $plugin_data, $plugin_file ) {
+		if ( plugin_basename( RANK_MATH_API_PLUGIN_FILE ) !== $plugin_file ) {
+			return $update;
+		}
+
+		$current_version = ( isset( $plugin_data['Version'] ) && $plugin_data['Version'] )
+			? $plugin_data['Version']
+			: RANK_MATH_API_VERSION;
+
+		$offer = array(
+			'id'           => 'github.com/' . $this->github_repo['owner'] . '/' . $this->github_repo['repo'],
+			'slug'         => dirname( $plugin_file ),
+			'plugin'       => $plugin_file,
+			'version'      => $current_version,
+			'new_version'  => $current_version,
+			'url'          => isset( $plugin_data['PluginURI'] ) ? $plugin_data['PluginURI'] : '',
+			'tested'       => '6.9.3',
+			'requires_php' => '7.4',
+			'icons'        => array(),
+			'banners'      => array(),
+			'banners_rtl'  => array(),
+		);
+
+		// Reuse already-cached release data only; never fire a GitHub request while the
+		// Plugins screen is rendering (the actual fetch lives in check_for_update()).
+		$release_data = get_transient( 'rank_math_api_github_release' );
+		if ( is_array( $release_data )
+			&& ! empty( $release_data['version'] )
+			&& ! empty( $release_data['download_url'] )
+			&& version_compare( $release_data['version'], $current_version, '>' ) ) {
+			$offer['version']     = $release_data['version'];
+			$offer['new_version'] = $release_data['version'];
+			$offer['package']     = $release_data['download_url'];
+		}
+
+		return $offer;
 	}
 
 	/**
