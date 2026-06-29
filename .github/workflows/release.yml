@@ -3,6 +3,10 @@
 # og publiserer GitHub-releasen med zip-en som vedlegg. Updateren i pluginen krever
 # et vedlegg med EKSAKT navn `rank-math-api-manager.zip` (den hopper over GitHubs
 # auto-genererte "Source code"), og WP-mappa i zip-en må være `rank-math-api-manager/`.
+#
+# Trigges normalt av en versjons-tag (git push origin v1.1.2). I miljøer der tag-push
+# er blokkert kan workflowen kjøres manuelt (Actions -> Release plugin -> Run workflow)
+# med versjonen som input; da opprettes taggen av selve releasen.
 
 name: Release plugin
 
@@ -10,6 +14,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versjon uten ledende v (må matche plugin-headeren), f.eks. 1.1.2'
+        required: true
+        default: '1.1.2'
 
 permissions:
   contents: write
@@ -20,9 +30,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Utled versjon fra tag
+      - name: Utled versjon
         id: ver
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ github.event.inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Sjekk at PHP-headeren matcher taggen (fanger glemt versjons-bump)
         run: |
@@ -43,5 +59,6 @@ jobs:
       - name: Publiser release med zip-vedlegg
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.version }}
           files: rank-math-api-manager.zip
           generate_release_notes: true
