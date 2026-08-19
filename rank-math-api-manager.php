@@ -3,7 +3,7 @@
  * Plugin Name: Agent A SEO Tools
  * Plugin URI: https://agenta.no
  * Description: Rank Math metadata-oppdatering (SEO-tittel, beskrivelse, canonical, fokusnøkkelord) via REST API, pluss vendor-nøytrale AI-synlighetsverktøy som llms.txt. Fungerer med både Rank Math og Yoast.
- * Version: 1.1.3
+ * Version: 1.1.4
  * Author: Agenta AS
  * Author URI: https://agenta.no
  * License: GPL v3 or later
@@ -29,7 +29,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define plugin constants
-define('RANK_MATH_API_VERSION', '1.1.3');
+define('RANK_MATH_API_VERSION', '1.1.4');
 define('RANK_MATH_API_PLUGIN_FILE', __FILE__);
 define('RANK_MATH_API_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('RANK_MATH_API_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -54,6 +54,17 @@ class Rank_Math_API_Manager_Extended {
 	 * @var array
 	 */
 	private $plugin_data = null;
+
+	/**
+	 * SEO meta keys this plugin registered for REST itself, per post type.
+	 *
+	 * Only these are hidden from readers who cannot edit the post — a key another
+	 * plugin registered is that plugin's call, not ours.
+	 *
+	 * @since 1.1.4
+	 * @var array
+	 */
+	private $own_rest_meta_keys = array();
 
 	/**
 	 * GitHub repository information
@@ -150,6 +161,18 @@ class Rank_Math_API_Manager_Extended {
 		
 		// Vendor-neutral routes (llms.txt, capability discovery) — no SEO plugin required.
 		add_action( 'rest_api_init', [ $this, 'register_agenta_seo_routes' ] );
+
+		// Yoast stores its SEO fields in protected post meta that WordPress does
+		// not expose over REST, so Agent A can neither read nor write them. Without
+		// a read, a "fill only what is empty" job cannot tell an empty field from a
+		// hidden one — so it skips the page instead of risking an overwrite. This
+		// registration is what makes Yoast title/description/focus keyphrase
+		// readable and writable, and it never overrides an existing registration.
+		add_action( 'rest_api_init', [ $this, 'register_yoast_meta_fields' ] );
+
+		// Late priority: the guard needs to know which keys the registrations
+		// above actually claimed before it can decide what to hide.
+		add_action( 'rest_api_init', [ $this, 'register_seo_meta_read_guard' ], 20 );
 
 		// Only register Rank Math-specific functionality if dependencies are met.
 		if ( $this->are_dependencies_met() ) {
@@ -1348,8 +1371,185 @@ class Rank_Math_API_Manager_Extended {
 				);
 
 				register_post_meta( $post_type, $meta_key, $args );
+				$this->remember_own_rest_meta_key( $post_type, $meta_key );
 			}
 		}
+	}
+
+	/**
+	 * Yoast's SEO fields, mapped to the same roles Rank Math exposes.
+	 *
+	 * @since 1.1.4
+	 * @return array
+	 */
+	private function get_supported_yoast_meta_fields() {
+		return array(
+			'_yoast_wpseo_title'    => array(
+				'description'       => 'Yoast SEO Title',
+				'sanitize_callback' => array( $this, 'sanitize_rank_math_text_field' ),
+			),
+			'_yoast_wpseo_metadesc' => array(
+				'description'       => 'Yoast Meta Description',
+				'sanitize_callback' => array( $this, 'sanitize_rank_math_text_field' ),
+			),
+			'_yoast_wpseo_focuskw'  => array(
+				'description'       => 'Yoast Focus Keyphrase',
+				'sanitize_callback' => array( $this, 'sanitize_rank_math_focus_keyword' ),
+			),
+		);
+	}
+
+	/**
+	 * Is Yoast SEO (free or Premium) active on this site?
+	 *
+	 * @since 1.1.4
+	 * @return bool
+	 */
+	private function is_yoast_active() {
+		return defined( 'WPSEO_VERSION' )
+			|| $this->is_plugin_active( 'wordpress-seo/wp-seo.php' )
+			|| $this->is_plugin_active( 'wordpress-seo-premium/wp-seo-premium.php' );
+	}
+
+	/**
+	 * Expose Yoast's SEO meta over REST for the public post types.
+	 *
+	 * Deliberately conservative: it runs only when Yoast is active, and it skips
+	 * any key another plugin already registered. Overriding someone else's
+	 * registration would replace their sanitization and auth rules — worse than
+	 * leaving the field unreachable, which Agent A handles by skipping the page.
+	 *
+	 * @since 1.1.4
+	 */
+	public function register_yoast_meta_fields() {
+		if ( ! $this->is_yoast_active() ) {
+			return;
+		}
+
+		foreach ( $this->get_allowed_post_types() as $post_type ) {
+			foreach ( $this->get_supported_yoast_meta_fields() as $meta_key => $field_config ) {
+				if ( registered_meta_key_exists( 'post', $meta_key, $post_type ) ) {
+					continue;
+				}
+
+				register_post_meta(
+					$post_type,
+					$meta_key,
+					array(
+						'show_in_rest'      => true,
+						'single'            => true,
+						'type'              => 'string',
+						'description'       => $field_config['description'],
+						'auth_callback'     => array( $this, 'check_meta_auth_permission' ),
+						'sanitize_callback' => $field_config['sanitize_callback'],
+					)
+				);
+				$this->remember_own_rest_meta_key( $post_type, $meta_key );
+			}
+		}
+	}
+
+	/**
+	 * Note a meta key this plugin exposed over REST, so the read guard knows
+	 * which keys are ours to hide.
+	 *
+	 * @since 1.1.4
+	 * @param string $post_type Post type.
+	 * @param string $meta_key  Meta key.
+	 */
+	private function remember_own_rest_meta_key( $post_type, $meta_key ) {
+		if ( ! isset( $this->own_rest_meta_keys[ $post_type ] ) ) {
+			$this->own_rest_meta_keys[ $post_type ] = array();
+		}
+
+		$this->own_rest_meta_keys[ $post_type ][ $meta_key ] = true;
+	}
+
+	/**
+	 * Hide the SEO meta we expose from readers who cannot edit the post.
+	 *
+	 * `show_in_rest` makes a meta key readable by anyone who can read the post —
+	 * anonymous visitors included. Titles and descriptions are public anyway
+	 * (they sit in the page HTML), but focus keyphrases are internal SEO work and
+	 * were readable by anyone hitting /wp-json. Agent A always authenticates, so
+	 * nothing it does depends on the anonymous read.
+	 *
+	 * @since 1.1.4
+	 */
+	public function register_seo_meta_read_guard() {
+		foreach ( $this->get_allowed_post_types() as $post_type ) {
+			add_filter( "rest_prepare_{$post_type}", array( $this, 'hide_seo_meta_from_readers' ), 10, 2 );
+		}
+	}
+
+	/**
+	 * Strip our SEO meta keys unless the current user may edit the post.
+	 *
+	 * @since 1.1.4
+	 * @param WP_REST_Response $response Prepared response.
+	 * @param WP_Post          $post     Post object.
+	 * @return WP_REST_Response
+	 */
+	public function hide_seo_meta_from_readers( $response, $post ) {
+		if ( ! is_object( $response ) || ! method_exists( $response, 'get_data' ) || ! $post ) {
+			return $response;
+		}
+
+		$post_type = get_post_type( $post );
+		$own_keys  = isset( $this->own_rest_meta_keys[ $post_type ] ) ? $this->own_rest_meta_keys[ $post_type ] : array();
+
+		if ( empty( $own_keys ) || current_user_can( 'edit_post', $post->ID ) ) {
+			return $response;
+		}
+
+		$data = $response->get_data();
+
+		if ( empty( $data['meta'] ) || ! is_array( $data['meta'] ) ) {
+			return $response;
+		}
+
+		foreach ( array_keys( $own_keys ) as $meta_key ) {
+			unset( $data['meta'][ $meta_key ] );
+		}
+
+		$response->set_data( $data );
+
+		return $response;
+	}
+
+	/**
+	 * Are the Yoast fields actually reachable over REST right now?
+	 *
+	 * Reported to Agent A through the info endpoint so the dashboard can say
+	 * whether metadata autofix will work on this site — instead of promising a
+	 * fix that silently writes nothing.
+	 *
+	 * @since 1.1.4
+	 * @return bool
+	 */
+	private function yoast_meta_rest_ready() {
+		if ( ! $this->is_yoast_active() ) {
+			return false;
+		}
+
+		$checked = 0;
+
+		foreach ( array( 'page', 'post' ) as $post_type ) {
+			if ( ! post_type_exists( $post_type ) ) {
+				continue;
+			}
+
+			$registered = get_registered_meta_keys( 'post', $post_type );
+			$checked++;
+
+			foreach ( array_keys( $this->get_supported_yoast_meta_fields() ) as $meta_key ) {
+				if ( empty( $registered[ $meta_key ] ) || empty( $registered[ $meta_key ]['show_in_rest'] ) ) {
+					return false;
+				}
+			}
+		}
+
+		return $checked > 0;
 	}
 
 	/**
@@ -1417,9 +1617,17 @@ class Rank_Math_API_Manager_Extended {
 	 * @return WP_REST_Response
 	 */
 	public function agenta_seo_info() {
+		$features = [ 'rankmath-meta', 'llms-txt' ];
+
+		// Reported only when the Yoast fields really are reachable over REST, so
+		// Agent A can distinguish "autofix will work" from "autofix will skip".
+		if ( $this->yoast_meta_rest_ready() ) {
+			$features[] = 'yoast-meta';
+		}
+
 		return new WP_REST_Response( [
 			'version'      => RANK_MATH_API_VERSION,
-			'features'     => [ 'rankmath-meta', 'llms-txt' ],
+			'features'     => $features,
 			'wpFsWritable' => $this->llms_txt_dir_writable(),
 		], 200 );
 	}
